@@ -1,0 +1,9 @@
+inferforge-tree 1
+7
+split K 224 1 2
+leaf fused
+split N 6 3 4
+leaf separate
+split K 320 5 6
+leaf fused
+leaf fused
