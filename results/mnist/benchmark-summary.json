@@ -1,0 +1,62 @@
+{
+  "cpu": "Intel Core Ultra 7 258V",
+  "logical_cpu": 2,
+  "compiler": "GCC 15.2.0",
+  "build": "Release",
+  "flags": "-O3 -DNDEBUG -std=c++20",
+  "threads": 1,
+  "input": "examples/mnist/test-00000.pgm",
+  "shape": [
+    1,
+    784,
+    128
+  ],
+  "tree": "results/optimizer.tree",
+  "series_per_mode": 45,
+  "target_us_per_batch": 5000,
+  "layer": {
+    "separate": {
+      "median_ns": 13125.8125,
+      "q1_ns": 13111.0195,
+      "q3_ns": 13192.832
+    },
+    "fused": {
+      "median_ns": 11785.7656,
+      "q1_ns": 11736.5859,
+      "q3_ns": 11822.6328
+    },
+    "paired_separate_minus_fused": {
+      "median_ns": 1376.8360000000011,
+      "q1_ns": 1290.3984,
+      "q3_ns": 1428.8593999999994
+    },
+    "fused_wins": 44,
+    "separate_wins": 1,
+    "ties": 0,
+    "repeats": [
+      256
+    ]
+  },
+  "network": {
+    "separate": {
+      "median_ns": 13647.2852,
+      "q1_ns": 13614.1074,
+      "q3_ns": 13658.9551
+    },
+    "fused": {
+      "median_ns": 12208.6211,
+      "q1_ns": 12181.791,
+      "q3_ns": 12238.6035
+    },
+    "learned": {
+      "median_ns": 11753.377,
+      "q1_ns": 11737.6816,
+      "q3_ns": 11772.6406
+    }
+  },
+  "network_repeats": [
+    512
+  ],
+  "model_sha256": "b2d02f5e6bba833d7c3494a277dbc20cc65b81a6675f54fc781251a6eaca9751",
+  "tree_sha256": "59aaed506c4528b2d524740675fd03083704e1160efb81bee0a4ccd3f2ba600b"
+}

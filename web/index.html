@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>InferForge</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell header-content">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">IF</span>InferForge</div>
+      <nav class="navigation" aria-label="Разделы приложения">
+        <button id="nav-compare" type="button" aria-current="page">Распознавание</button>
+        <button id="nav-batches" type="button">Пакеты</button>
+        <button id="nav-graph" type="button">Граф и план</button>
+        <button id="nav-experiment" type="button">Эксперимент</button>
+      </nav>
+      <span class="runtime">Локальный CPU</span>
+    </div>
+  </header>
+  <main class="shell">
+    <section id="compare-page" aria-labelledby="compare-title">
+      <div class="page-heading recognition-heading">
+        <h1 id="compare-title">Распознать и сравнить</h1>
+        <span class="mono muted">MNIST · 784 → 128 → 10</span>
+      </div>
+      <div class="recognition-grid">
+        <section class="surface recognition-panel">
+          <header class="panel-heading"><h2>Вход для модели</h2></header>
+          <form id="recognition-form" class="recognition-content">
+            <div class="input-tabs" aria-label="Источник изображения">
+              <button type="button" data-source="draw" aria-pressed="true">Рисунок</button>
+              <button type="button" data-source="upload" aria-pressed="false">Файл</button>
+              <button type="button" data-source="example" aria-pressed="false">Пример MNIST</button>
+            </div>
+            <div id="recognition-draw">
+              <canvas id="digit-draw" width="240" height="240" role="img" aria-label="Поле для рисунка цифры"></canvas>
+              <div class="draw-controls">
+                <span class="muted">Светлый штрих на тёмном фоне</span>
+                <button id="draw-clear" class="secondary" type="button">Очистить</button>
+              </div>
+            </div>
+            <div id="recognition-upload" class="recognition-fields" hidden>
+              <label>Файл изображения<input id="digit-file" type="file" accept="image/png,image/jpeg,.pgm"></label>
+              <label>Яркость штриха
+                <select id="digit-ink">
+                  <option value="auto">По фону изображения</option>
+                  <option value="light">Светлый штрих</option>
+                  <option value="dark">Тёмный штрих</option>
+                </select>
+              </label>
+            </div>
+            <div id="recognition-example" class="recognition-fields" hidden>
+              <label>Тестовое изображение<select id="compare-example" class="mono"></select></label>
+            </div>
+            <div class="recognition-options">
+              <label>Дерево<select id="compare-tree" class="mono"></select></label>
+              <label id="digit-label-wrap">Ваша метка <input type="number" id="digit-label" min="0" max="9" placeholder="0–9"></label>
+            </div>
+            <button class="primary" type="submit" id="recognize">Распознать и сравнить</button>
+            <div class="message" id="recognition-message" role="status" aria-live="polite" hidden></div>
+          </form>
+        </section>
+        <section class="surface recognition-panel recognition-preview">
+          <header class="panel-heading"><h2>Пиксели, которые получила модель</h2><span class="count">28 × 28</span></header>
+          <div class="recognition-content" id="recognition-image">
+            <p class="muted">Здесь появится растр после подготовки входа.</p>
+          </div>
+        </section>
+      </div>
+      <section id="recognition-results" hidden aria-labelledby="comparison-title">
+        <div class="surface">
+          <header class="panel-heading wrap">
+            <h2 id="comparison-title">Исполнение трёх планов</h2>
+            <span id="comparison-hardware" class="muted"></span>
+            <button type="button" id="download-comparison" class="secondary">Скачать JSON</button>
+          </header>
+          <div id="comparison-table" class="table-scroll"></div>
+          <div id="comparison-findings" class="comparison-findings"></div>
+        </div>
+        <details class="surface comparison-disclosure" id="comparison-plans">
+          <summary>Граф, планы и решение дерева</summary>
+          <div class="recognition-content">
+            <label class="filter-label">Показывать план<select id="comparison-mode" class="mono">
+              <option value="learned">learned</option><option value="separate">separate</option><option value="fused">fused</option>
+            </select></label>
+            <div id="comparison-diagrams" class="workspace-grid">
+              <article><h3>Исходный граф</h3><div id="comparison-graph" class="diagram-scroll"></div></article>
+              <article><h3>План выполнения</h3><div id="comparison-plan" class="diagram-scroll"></div></article>
+              <aside id="comparison-plan-detail" class="inspector inspector-content"></aside>
+            </div>
+          </div>
+        </details>
+        <details class="surface comparison-disclosure" open>
+          <summary>Логиты всех стратегий</summary>
+          <div class="table-scroll" id="comparison-logits"></div>
+        </details>
+      </section>
+    </section>
+    <section id="batches-page" aria-labelledby="batches-title" hidden>
+      <div class="page-heading"><h1 id="batches-title">Сравнить на разных размерах пакета</h1></div>
+      <section class="surface recognition-content">
+        <form id="batches-form" class="batches-options">
+          <p>Первые <code>M</code> изображений MNIST test · <code>M = 1, 2, 4, 8, 16, 32, 64</code></p>
+          <label class="filter-label">Дерево<select id="batches-tree" class="mono"></select></label>
+          <button type="submit" class="primary" id="run-batches">Сравнить пакеты</button>
+        </form>
+        <div id="batches-message" class="message" role="status" aria-live="polite" hidden></div>
+      </section>
+      <section id="batches-results" class="surface" hidden>
+        <header class="panel-heading wrap">
+          <h2>Результаты замеров</h2><span id="batches-hardware" class="muted"></span>
+          <button type="button" id="download-batches" class="secondary">Скачать JSON</button>
+        </header>
+        <div id="batches-table" class="table-scroll"></div>
+        <div id="batches-findings" class="comparison-findings"></div>
+      </section>
+    </section>
+    <section id="graph-page" aria-labelledby="graph-title" hidden>
+      <div class="page-heading">
+        <h1 id="graph-title">Граф и план</h1>
+        <span id="graph-caption" class="muted mono"></span>
+      </div>
+      <form id="configuration" class="configuration surface">
+        <label>Модель<select id="model" class="mono"></select></label>
+        <label>Входные данные<select id="input-file" class="mono"></select></label>
+        <label>Стратегия
+          <select id="mode" class="mono">
+            <option value="separate">separate</option>
+            <option value="fused">fused</option>
+            <option value="learned" selected>learned</option>
+          </select>
+        </label>
+        <label id="tree-field">Дерево<select id="tree" class="mono"></select></label>
+        <button class="primary" type="submit" id="run" disabled>Выполнить</button>
+      </form>
+      <div id="engine-message" class="message" role="status" aria-live="polite" hidden></div>
+      <div id="workspace" hidden>
+        <div class="subnav" aria-label="Представление движка">
+          <button id="show-diagrams" aria-pressed="true" type="button">Схема исполнения</button>
+          <button id="show-tensors" aria-pressed="false" type="button">Тензоры</button>
+          <span id="workspace-caption" class="mono muted"></span>
+        </div>
+        <section id="diagrams" class="workspace-grid" aria-label="Граф и подготовленный план">
+          <article class="surface diagram-panel">
+            <header class="panel-heading"><h2>Исходный граф</h2><span id="node-count" class="count"></span></header>
+            <div id="source-diagram" class="diagram-scroll"></div>
+          </article>
+          <article class="surface diagram-panel">
+            <header class="panel-heading"><h2>Подготовленный план</h2><span id="step-count" class="count"></span></header>
+            <div id="plan-diagram" class="diagram-scroll"></div>
+          </article>
+          <aside class="surface inspector">
+            <header class="panel-heading"><h2>Сведения о шаге</h2></header>
+            <div id="step-detail" class="inspector-content"></div>
+          </aside>
+        </section>
+        <section id="tensor-panel" class="surface" aria-labelledby="tensor-title" hidden>
+          <header class="panel-heading"><h2 id="tensor-title">Тензоры</h2><span id="tensor-caption" class="muted"></span></header>
+          <div id="tensor-table" class="table-scroll"></div>
+          <div id="constant-detail" class="constant-detail" hidden></div>
+        </section>
+        <section class="surface io-panel" aria-label="Вход и выход инференса">
+          <div class="io-grid">
+            <div>
+              <div class="io-heading"><h2 id="input-heading">Входная матрица</h2><span id="input-shape" class="mono muted"></span></div>
+              <div id="input-matrix" class="matrix-scroll"></div>
+              <div id="io-actions" class="io-actions">
+                <button id="reset-input" class="secondary" type="button">Сбросить значения</button>
+                <button id="compare-inputs" class="secondary" type="button">Выполнить два входа на одном плане</button>
+              </div>
+            </div>
+            <div>
+              <div class="io-heading"><h2 id="output-heading">Выходная матрица</h2></div>
+              <div id="run-output" aria-live="polite"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+    <section id="experiment-page" aria-labelledby="experiment-title" hidden>
+      <div class="page-heading">
+        <h1 id="experiment-title">Эксперимент</h1>
+        <button id="refresh-experiment" class="secondary" type="button">Обновить замеры</button>
+      </div>
+      <div id="experiment-message" class="message" role="status" aria-live="polite" hidden></div>
+      <div id="experiment-content" hidden>
+        <div id="experiment-meta" class="experiment-meta"></div>
+        <div class="experiment-grid">
+          <article class="surface">
+            <header class="panel-heading"><h2>Итог по стратегиям</h2></header>
+            <div class="summary-content">
+              <label class="filter-label">Выборка
+                <select id="split">
+                  <option value="test">Отложенная</option>
+                  <option value="train">Обучающая</option>
+                  <option value="all">Все формы</option>
+                </select>
+              </label>
+              <div id="strategy-summary" class="table-scroll"></div>
+              <div id="experiment-notes"></div>
+            </div>
+          </article>
+          <article class="surface scatter-panel">
+            <header class="panel-heading">
+              <h2>Замеры по формам</h2>
+              <label class="filter-label plot-scale">Масштаб
+                <select id="scale"><option value="log">Логарифмический</option><option value="linear">Линейный</option></select>
+              </label>
+            </header>
+            <div class="scatter-content">
+              <div id="scatter"></div>
+              <div id="point-detail" class="point-detail" aria-live="polite"></div>
+            </div>
+          </article>
+        </div>
+        <article class="surface">
+          <header class="panel-heading wrap">
+            <h2>Таблица форм</h2>
+            <div class="table-filters">
+              <label><input id="errors-only" type="checkbox"> Только ошибки дерева</label>
+              <label class="filter-label">Сортировка
+                <select id="sort">
+                  <option value="shape">По форме</option>
+                  <option value="gain-desc">По выигрышу, больший первым</option>
+                  <option value="gain-asc">По выигрышу, меньший первым</option>
+                </select>
+              </label>
+            </div>
+          </header>
+          <div id="forms-table" class="table-scroll forms-table"></div>
+        </article>
+        <article class="surface">
+          <header class="panel-heading"><h2>Полная сеть <code id="network-model"></code></h2></header>
+          <div id="network-summary" class="table-scroll"></div>
+        </article>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

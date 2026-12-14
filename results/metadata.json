@@ -1,0 +1,5 @@
+{
+  "cpu": "Intel Core Ultra 7 258V",
+  "build": "Release · GCC 15.2.0",
+  "network_model": "demo.model"
+}

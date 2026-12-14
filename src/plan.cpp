@@ -4,14 +4,14 @@
 
 #include <algorithm>
 #include <ostream>
-#include <sstream>
 #include <stdexcept>
 #include <utility>
 
 namespace inferforge
 {
-  Plan::Plan(Graph graph)
+  Plan::Plan(Graph graph, Mode mode)
     : graph_{std::move(graph)},
+      mode_{mode},
       buffers_{std::vector<std::optional<Tensor>>(graph_.values.size())}
   {
   }
@@ -23,7 +23,7 @@ namespace inferforge
       throw std::runtime_error("learned mode requires an optimizer tree");
     }
 
-    Plan plan{std::move(graph)};
+    Plan plan{std::move(graph), mode};
     const auto& [values, nodes, input, output]{plan.graph_};
     const std::size_t missing{nodes.size()};
     std::vector<std::size_t> producer{std::vector<std::size_t>(values.size(), missing)};
@@ -72,43 +72,41 @@ namespace inferforge
         values[product.left].shape.cols,
         values[product.right].shape.cols
       };
-      std::ostringstream description{};
-      description << values[product.output].name << " -> " << values[sum.output].name
-                  << " -> " << values[activation.output].name << " [M=" << shape[0]
-                  << " K=" << shape[1] << " N=" << shape[2] << "] ";
+      FusionCandidate candidate{{product_index, sum_index, index}, shape, {},
+                                Strategy::Separate, {}};
 
-      if(uses[product.output] != 1 || uses[sum.output] != 1)
+      for(const auto intermediate : {product.output, sum.output})
       {
-        description << "separate (intermediate has another consumer)";
+        if(uses[intermediate] != 1)
+        {
+          candidate.blocking_values.push_back(intermediate);
+        }
       }
-      else
+
+      if(candidate.blocking_values.empty())
       {
-        std::string trace{};
-        Strategy strategy{mode == Mode::Fused ? Strategy::Fused : Strategy::Separate};
-
-        if(mode == Mode::Learned)
+        if(mode == Mode::Fused)
         {
-          strategy = optimizer->predict(shape, &trace);
+          candidate.strategy = Strategy::Fused;
         }
-        else
+        else if(mode == Mode::Learned)
         {
-          trace = strategyName(strategy);
+          candidate.strategy = optimizer->predict(shape, &candidate.trace);
         }
 
-        description << trace;
-
-        if(strategy == Strategy::Fused)
+        if(candidate.strategy == Strategy::Fused)
         {
           // Replace at ReLU so the weights and bias are ready even across independent nodes.
           skipped[product_index] = true;
           skipped[sum_index] = true;
           replacements[index] = Step{
-            {Op::MatMul, product.left, product.right, activation.output}, sum.right
+            {Op::MatMul, product.left, product.right, activation.output}, sum.right,
+            candidate.nodes
           };
         }
       }
 
-      plan.decisions_.push_back(description.str());
+      plan.candidates_.push_back(std::move(candidate));
     }
 
     plan.buffers_[input].emplace(values[input].shape);
@@ -117,7 +115,7 @@ namespace inferforge
     {
       if(!skipped[index])
       {
-        const Step step{replacements[index].value_or(Step{nodes[index], std::nullopt})};
+        const Step step{replacements[index].value_or(Step{nodes[index], std::nullopt, {index}})};
         plan.steps_.push_back(step);
         plan.buffers_[step.node.output].emplace(values[step.node.output].shape);
       }
@@ -217,14 +215,32 @@ namespace inferforge
 
     output << "Fusion candidates\n";
 
-    if(decisions_.empty())
+    if(candidates_.empty())
     {
       output << "  none\n";
     }
 
-    for(const std::string& decision : decisions_)
+    for(const FusionCandidate& candidate : candidates_)
     {
-      output << "  " << decision << '\n';
+      for(std::size_t index{}; index < candidate.nodes.size(); ++index)
+      {
+        const Node& node{graph_.nodes[candidate.nodes[index]]};
+        output << (index == 0 ? "  " : " -> ") << graph_.values[node.output].name;
+      }
+
+      const auto [m, k, n]{candidate.shape};
+      output << " [M=" << m << " K=" << k << " N=" << n << "] ";
+
+      if(!candidate.blocking_values.empty())
+      {
+        output << "separate (intermediate has another consumer)";
+      }
+      else
+      {
+        output << (candidate.trace.empty() ? strategyName(candidate.strategy) : candidate.trace);
+      }
+
+      output << '\n';
     }
 
     output << "Execution steps\n";

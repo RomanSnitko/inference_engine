@@ -1,0 +1,39 @@
+{
+  "selection": "MNIST test indices 0..99",
+  "count": 100,
+  "pytorch": "2.15.0+cpu",
+  "atol": 4e-05,
+  "rtol": 1e-05,
+  "max_abs_vs_pytorch": {
+    "separate": 2.389066161789799e-06,
+    "fused": 2.389066161789799e-06,
+    "learned": 2.389066161789799e-06
+  },
+  "argmax_matches_pytorch": {
+    "separate": 100,
+    "fused": 100,
+    "learned": 100
+  },
+  "correct_vs_label": {
+    "pytorch": 98,
+    "separate": 98,
+    "fused": 98,
+    "learned": 98
+  },
+  "max_abs_vs_separate": {
+    "fused": 0.0,
+    "learned": 0.0
+  },
+  "pytorch_misclassifications": [
+    {
+      "index": 8,
+      "label": 5,
+      "prediction": 8
+    },
+    {
+      "index": 38,
+      "label": 2,
+      "prediction": 3
+    }
+  ]
+}

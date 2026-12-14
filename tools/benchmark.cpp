@@ -1,3 +1,4 @@
+#include "json_output.hpp"
 #include "kernels.hpp"
 #include "plan.hpp"
 #include "text_format.hpp"
@@ -81,6 +82,120 @@ namespace inferforge
       }
     }
 
+    void writeFragmentHeader(std::ostream& csv)
+    {
+      csv << "M,K,N,series,first,separate_ns,fused_ns,separate_runs,fused_runs\n";
+    }
+
+    void benchmarkFragment(std::ostream& csv,
+                           const Tensor& input,
+                           const Tensor& weights,
+                           const Tensor& bias,
+                           std::size_t first_phase,
+                           const Settings& settings)
+    {
+      const auto [m, k]{input.shape()};
+      const std::size_t n{weights.shape().cols};
+      Tensor product{{m, n}};
+      Tensor sum{{m, n}};
+      Tensor separate_output{{m, n}};
+      Tensor fused_output{{m, n}};
+
+      const auto separate{[&]
+      {
+        matMul(input, weights, product);
+        addBias(product, bias, sum);
+        relu(sum, separate_output);
+      }};
+      const auto fused{[&]
+      {
+        fusedMatMulAddRelu(input, weights, bias, fused_output);
+      }};
+
+      separate();
+      fused();
+
+      if(!nearlyEqual(separate_output, fused_output))
+      {
+        throw std::runtime_error("kernel mismatch for " + std::to_string(m) + "x" +
+                                 std::to_string(k) + "x" + std::to_string(n));
+      }
+
+      const float* separate_data{separate_output.values().data()};
+      const float* fused_data{fused_output.values().data()};
+      const std::size_t runs{std::max(calibrate(separate, separate_data, settings.target_ns),
+                                      calibrate(fused, fused_data, settings.target_ns))};
+
+      for(std::size_t series{}; series < settings.series; ++series)
+      {
+        const bool separate_first{(first_phase + series) % 2 == 0};
+        Measurement a{};
+        Measurement b{};
+
+        if(separate_first)
+        {
+          a = measure(separate, separate_data, runs);
+          b = measure(fused, fused_data, runs);
+        }
+        else
+        {
+          b = measure(fused, fused_data, runs);
+          a = measure(separate, separate_data, runs);
+        }
+
+        csv << m << ',' << k << ',' << n << ',' << series << ','
+            << (separate_first ? "separate" : "fused") << ',' << a.ns_per_run << ','
+            << b.ns_per_run << ',' << a.runs << ',' << b.runs << '\n';
+      }
+    }
+
+    void benchmarkLayer(std::ostream& csv,
+                        const char* model_path,
+                        const char* input_path,
+                        std::string_view product_name,
+                        const Settings& settings)
+    {
+      const Graph graph{loadModel(model_path)};
+      const Tensor input{loadTensor(input_path)};
+      const auto& values{graph.values};
+
+      if(input.shape() != values[graph.input].shape)
+      {
+        throw std::runtime_error("input tensor shape does not match model input");
+      }
+
+      const auto product{std::ranges::find_if(graph.nodes, [&](const Node& node)
+      {
+        return node.op == Op::MatMul && values[node.output].name == product_name &&
+          node.left == graph.input && values[node.right].constant.has_value();
+      })};
+
+      if(product == graph.nodes.end())
+      {
+        throw std::runtime_error("layer needs a named MatMul from the graph input and weights");
+      }
+
+      const auto sum{std::ranges::find_if(graph.nodes, [&](const Node& node)
+      {
+        return node.op == Op::Add && node.left == product->output &&
+          values[node.right].constant.has_value();
+      })};
+
+      const auto is_activation{[&](const Node& node)
+      {
+        return node.op == Op::Relu && node.left == sum->output;
+      }};
+
+      if(sum == graph.nodes.end() || !std::ranges::any_of(graph.nodes, is_activation))
+      {
+        throw std::runtime_error("layer needs Add with constant bias followed by ReLU");
+      }
+
+      writeFragmentHeader(csv);
+      benchmarkFragment(csv, input, *values[product->right].constant,
+                        *values[sum->right].constant, 0, settings);
+    }
+
     void benchmarkFragments(std::ostream& csv,
                             unsigned seed,
                             std::size_t count,
@@ -109,7 +224,7 @@ namespace inferforge
 
       std::mt19937 random{seed};
       std::ranges::shuffle(shapes, random);
-      csv << "M,K,N,series,first,separate_ns,fused_ns,separate_runs,fused_runs\n";
+      writeFragmentHeader(csv);
 
       for(std::size_t index{}; index < count; ++index)
       {
@@ -117,61 +232,69 @@ namespace inferforge
         Tensor input{{m, k}};
         Tensor weights{{k, n}};
         Tensor bias{{1, n}};
-        Tensor product{{m, n}};
-        Tensor sum{{m, n}};
-        Tensor separate_output{{m, n}};
-        Tensor fused_output{{m, n}};
         fill(input, random);
         fill(weights, random);
         fill(bias, random);
 
-        const auto separate{[&]
+        benchmarkFragment(csv, input, weights, bias, index, settings);
+      }
+    }
+
+    constexpr std::array names{"separate", "fused", "learned"};
+    using NetworkPlans = std::array<Plan, names.size()>;
+
+    struct NetworkSample
+    {
+      std::size_t mode;
+      std::size_t series;
+      std::size_t position;
+      Measurement timing;
+    };
+
+    NetworkPlans prepareNetwork(const Graph& graph, const OptimizerTree& tree)
+    {
+      return {Plan::prepare(graph, Mode::Separate),
+              Plan::prepare(graph, Mode::Fused),
+              Plan::prepare(graph, Mode::Learned, &tree)};
+    }
+
+    std::vector<NetworkSample> measureNetwork(NetworkPlans& plans,
+                                              const Tensor& input,
+                                              const Settings& settings)
+    {
+      constexpr std::array order{
+        std::array{0u, 1u, 2u}, std::array{1u, 2u, 0u}, std::array{2u, 0u, 1u},
+        std::array{2u, 1u, 0u}, std::array{0u, 2u, 1u}, std::array{1u, 0u, 2u}
+      };
+      std::array<const float*, names.size()> outputs{};
+      std::size_t runs{};
+
+      for(std::size_t index{}; index < plans.size(); ++index)
+      {
+        outputs[index] = plans[index].run(input).values().data();
+        const auto run{[&]
         {
-          matMul(input, weights, product);
-          addBias(product, bias, sum);
-          relu(sum, separate_output);
+          plans[index].run(input);
         }};
-        const auto fused{[&]
+        runs = std::max(runs, calibrate(run, outputs[index], settings.target_ns));
+      }
+
+      std::vector<NetworkSample> samples{};
+
+      for(std::size_t series{}; series < settings.series; ++series)
+      {
+        for(std::size_t position{}; position < plans.size(); ++position)
         {
-          fusedMatMulAddRelu(input, weights, bias, fused_output);
-        }};
-
-        separate();
-        fused();
-
-        if(!nearlyEqual(separate_output, fused_output))
-        {
-          throw std::runtime_error("kernel mismatch for " + std::to_string(m) + "x" +
-                                   std::to_string(k) + "x" + std::to_string(n));
-        }
-
-        const float* separate_data{separate_output.values().data()};
-        const float* fused_data{fused_output.values().data()};
-        const std::size_t runs{std::max(calibrate(separate, separate_data, settings.target_ns),
-                                        calibrate(fused, fused_data, settings.target_ns))};
-
-        for(std::size_t series{}; series < settings.series; ++series)
-        {
-          const bool separate_first{(index + series) % 2 == 0};
-          Measurement a{};
-          Measurement b{};
-
-          if(separate_first)
+          const std::size_t index{order[series % order.size()][position]};
+          const auto run{[&]
           {
-            a = measure(separate, separate_data, runs);
-            b = measure(fused, fused_data, runs);
-          }
-          else
-          {
-            b = measure(fused, fused_data, runs);
-            a = measure(separate, separate_data, runs);
-          }
-
-          csv << m << ',' << k << ',' << n << ',' << series << ','
-              << (separate_first ? "separate" : "fused") << ',' << a.ns_per_run << ','
-              << b.ns_per_run << ',' << a.runs << ',' << b.runs << '\n';
+            plans[index].run(input);
+          }};
+          samples.push_back({index, series, position, measure(run, outputs[index], runs)});
         }
       }
+
+      return samples;
     }
 
     void benchmarkNetwork(std::ostream& csv,
@@ -183,47 +306,64 @@ namespace inferforge
       const Graph graph{loadModel(model_path)};
       const Tensor input{loadTensor(input_path)};
       const OptimizerTree tree{OptimizerTree::load(tree_path)};
-      std::array plans{Plan::prepare(graph, Mode::Separate),
-                       Plan::prepare(graph, Mode::Fused),
-                       Plan::prepare(graph, Mode::Learned, &tree)};
-      constexpr std::array names{"separate", "fused", "learned"};
+      auto plans{prepareNetwork(graph, tree)};
       const Tensor& reference{plans[0].run(input)};
-      std::array<const float*, plans.size()> outputs{};
-      std::size_t runs{};
 
-      for(std::size_t index{}; index < plans.size(); ++index)
+      for(std::size_t index{1}; index < plans.size(); ++index)
       {
-        const Tensor& output{plans[index].run(input)};
-
-        if(!nearlyEqual(reference, output))
+        if(!nearlyEqual(reference, plans[index].run(input)))
         {
           throw std::runtime_error("network output mismatch");
         }
-
-        outputs[index] = output.values().data();
-        const auto run{[&]
-        {
-          plans[index].run(input);
-        }};
-        runs = std::max(runs, calibrate(run, outputs[index], settings.target_ns));
       }
 
       csv << "mode,series,position,ns_per_run,runs\n";
 
-      for(std::size_t series{}; series < settings.series; ++series)
+      for(const auto& [mode, series, position, timing] : measureNetwork(plans, input, settings))
       {
-        for(std::size_t position{}; position < plans.size(); ++position)
-        {
-          const std::size_t index{(series + position) % plans.size()};
-          const auto run{[&]
-          {
-            plans[index].run(input);
-          }};
-          const Measurement timing{measure(run, outputs[index], runs)};
-          csv << names[index] << ',' << series << ',' << position << ','
-              << timing.ns_per_run << ',' << timing.runs << '\n';
-        }
+        csv << names[mode] << ',' << series << ',' << position << ','
+            << timing.ns_per_run << ',' << timing.runs << '\n';
       }
+    }
+
+    void compareNetwork(std::ostream& output,
+                        const char* model_path,
+                        const char* input_path,
+                        const char* tree_path,
+                        const Settings& settings)
+    {
+      const Graph graph{loadModel(model_path)};
+      const Tensor input{loadTensor(input_path)};
+      const OptimizerTree tree{OptimizerTree::load(tree_path)};
+      auto plans{prepareNetwork(graph, tree)};
+      const auto samples{measureNetwork(plans, input, settings)};
+
+      output << "{\"build\":";
+      writeJsonString(output, INFERFORGE_BUILD_CONFIG);
+      output << ",\"compiler\":";
+      writeJsonString(output, INFERFORGE_COMPILER);
+      output << ",\"runs\":[";
+
+      for(std::size_t index{}; index < plans.size(); ++index)
+      {
+        output << (index == 0 ? "{" : ",{") << "\"plan\":";
+        plans[index].printJson(output, false);
+        output << ",\"output\":";
+        writeTensorJson(output, plans[index].run(input));
+        output << '}';
+      }
+
+      output << "],\"samples\":[";
+
+      for(const auto& sample : samples)
+      {
+        const auto& [mode, series, position, timing]{sample};
+        output << (&sample == &samples.front() ? "{" : ",{") << "\"mode\":";
+        writeJsonString(output, names[mode]);
+        output << ",\"series\":" << series << ",\"position\":" << position
+               << ",\"runs\":" << timing.runs << ",\"ns_per_run\":" << timing.ns_per_run << '}';
+      }
+      output << "]}\n";
     }
 
     Settings parseSettings(const char* series_arg, const char* target_arg)
@@ -250,12 +390,16 @@ int main(int argc, char** argv)
     const std::string_view command{argc > 1 ? argv[1] : ""};
     const bool fragments{command == "fragments" && argc == 7};
     const bool network{command == "network" && argc == 8};
+    const bool layer{command == "layer" && argc == 8};
+    const bool compare{command == "compare" && argc == 7};
 
-    if(!fragments && !network)
+    if(!fragments && !network && !layer && !compare)
     {
       std::cerr << "Usage:\n"
                 << "  inferforge_bench fragments CSV SEED SHAPES SERIES TARGET_US\n"
-                << "  inferforge_bench network CSV MODEL INPUT TREE SERIES TARGET_US\n";
+                << "  inferforge_bench network CSV MODEL INPUT TREE SERIES TARGET_US\n"
+                << "  inferforge_bench layer CSV MODEL INPUT MATMUL_OUTPUT SERIES TARGET_US\n"
+                << "  inferforge_bench compare MODEL INPUT TREE SERIES TARGET_US\n";
       return 2;
     }
 
@@ -265,6 +409,12 @@ int main(int argc, char** argv)
     }
 
     const Settings settings{parseSettings(argv[argc - 2], argv[argc - 1])};
+    if(compare)
+    {
+      compareNetwork(std::cout, argv[2], argv[3], argv[4], settings);
+      return 0;
+    }
+
     std::ofstream csv{argv[2]};
     csv.exceptions(std::ios::badbit | std::ios::failbit);
     csv << std::setprecision(9);
@@ -279,6 +429,10 @@ int main(int argc, char** argv)
       }
 
       benchmarkFragments(csv, parseNumber<unsigned>(argv[3], "seed"), count, settings);
+    }
+    else if(layer)
+    {
+      benchmarkLayer(csv, argv[3], argv[4], argv[5], settings);
     }
     else
     {

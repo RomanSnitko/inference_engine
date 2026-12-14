@@ -1,281 +1,158 @@
-# InferForge Studio
+# InferForge
 
-Inference runtime для нейросетей на C++, с явным разделением на этапы компиляции графа (shape inference, optimization passes, memory planning) и этап исполнения (multi-threaded CPU executor), плюс встроенный профилировщик с экспортом трейсов в формате Chrome Tracing.
+Учебный движок инференса на C++20. Он загружает модель с фиксированными весами и выполняет граф на CPU. Обученный оптимизатор выбирает вариант исполнения фрагмента `MatMul → Add → ReLU` по размерам `M, K, N`. В локальном веб-интерфейсе можно сравнить исходный граф и готовый план, проследить решение дерева и проверить результат на изменённом входе.
 
-**Статус:** в разработке. Целевая платформа: CPU, x86-64, AVX2. Точность: FP32 (INT8 quantization — планируется).
+## Главный сценарий
 
----
-
-## Содержание
-
-- [Архитектура](#архитектура)
-- [Граф зависимостей модулей](#граф-зависимостей-модулей)
-- [Пайплайн исполнения](#пайплайн-исполнения)
-- [Модули](#модули)
-- [Модель памяти](#модель-памяти)
-- [Формат весов](#формат-весов)
-- [Технологический стек](#технологический-стек)
-- [Сборка и тесты](#сборка-и-тесты)
-- [Roadmap](#roadmap)
-
----
-
-## Архитектура
-
-Движок построен по классической compiler-style архитектуре: модель сначала превращается в промежуточное представление (граф), которое проходит через последовательность independent optimization passes, затем компилируется в memory-план, и только после этого исполняется.
-
-```mermaid
-flowchart TB
-    subgraph INPUT["Входные данные"]
-        WEIGHTS[("Файл весов\n(custom binary / ONNX)")]
-    end
-
-    subgraph FRONTEND["Frontend"]
-        IO["io\nParsing + Graph construction"]
-    end
-
-    subgraph MIDDLEEND["Middle-end"]
-        GRAPH["graph\nDAG representation\nShape inference"]
-        PASSES["passes\nOperator fusion\nConstant folding\nDead code elimination"]
-        MEMPLAN["memory::MemoryPlanner\nTensor lifetime analysis\nBuffer reuse"]
-    end
-
-    subgraph BACKEND["Backend"]
-        EXECUTOR["executor\nTopological scheduling\nThread pool dispatch"]
-        KERNELS["kernels\nOperator implementations\nNaive + SIMD variants"]
-        MEMORY["memory::Allocators\nArenaAllocator\nPersistentAllocator"]
-    end
-
-    subgraph OBSERVABILITY["Observability"]
-        PROFILER["profiler\nInstrumentation\nChrome Trace export"]
-    end
-
-    subgraph OUTPUT["Выход"]
-        LOGITS[("Logits / Generated tokens")]
-        TRACE[("trace.json")]
-    end
-
-    WEIGHTS --> IO --> GRAPH
-    GRAPH --> PASSES --> MEMPLAN
-    MEMPLAN --> EXECUTOR
-    EXECUTOR <--> KERNELS
-    EXECUTOR <--> MEMORY
-    EXECUTOR --> PROFILER
-    EXECUTOR --> LOGITS
-    PROFILER --> TRACE
-
-    classDef frontend fill:#2d3748,stroke:#718096,color:#e2e8f0
-    classDef middleend fill:#2c5282,stroke:#63b3ed,color:#e2e8f0
-    classDef backend fill:#276749,stroke:#68d391,color:#e2e8f0
-    classDef obs fill:#744210,stroke:#f6ad55,color:#e2e8f0
-    classDef io fill:#4a5568,stroke:#a0aec0,color:#e2e8f0
-
-    class IO frontend
-    class GRAPH,PASSES,MEMPLAN middleend
-    class EXECUTOR,KERNELS,MEMORY backend
-    class PROFILER obs
-    class WEIGHTS,LOGITS,TRACE io
-```
-
----
-
-## Граф зависимостей модулей
-
-Каждый модуль — отдельный CMake-таргет (статическая библиотека). Зависимости строго однонаправленные, циклов нет — это гарантируется структурой build-системы, а не соглашением.
-
-```mermaid
-flowchart BT
-    tensor["tensor"]
-    graph["graph"]
-    kernels["kernels"]
-    memory["memory"]
-    passes["passes"]
-    executor["executor"]
-    io["io"]
-    profiler["profiler"]
-
-    graph --> tensor
-    kernels --> tensor
-    memory --> tensor
-    passes --> graph
-    executor --> graph
-    executor --> kernels
-    executor --> memory
-    executor --> passes
-    io --> tensor
-    io --> graph
-    profiler --> executor
-
-    classDef l0 fill:#1a202c,stroke:#4a5568,color:#e2e8f0
-    class tensor l0
-```
-
-| Уровень | Модули | Может зависеть от |
-|---|---|---|
-| L0 | `tensor` | — |
-| L1 | `graph`, `kernels`, `memory` | `tensor` |
-| L2 | `passes` | `graph` |
-| L3 | `executor`, `io` | L0–L2 (`executor`: `graph`, `kernels`, `memory`, `passes`; `io`: `tensor`, `graph`) |
-| L4 | `profiler` | `executor` |
-
----
-
-## Пайплайн исполнения
-
-Последовательность вызовов при запуске инференса на одном входе, от чтения файла весов до получения логитов.
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant IO as io
-    participant Graph as graph
-    participant Passes as passes
-    participant Planner as memory::MemoryPlanner
-    participant Executor as executor
-    participant Kernels as kernels
-    participant Alloc as memory::Allocator
-    participant Profiler as profiler
-
-    User->>IO: LoadModel(path)
-    IO->>Graph: BuildGraph(weights)
-    Graph-->>IO: Graph (unoptimized)
-    IO-->>User: Graph
-
-    User->>Passes: Optimize(graph)
-    Passes->>Passes: FuseOps() / ConstantFold() / DCE()
-    Passes-->>User: Graph (optimized)
-
-    User->>Planner: Plan(graph)
-    Planner->>Planner: LifetimeAnalysis() + IntervalScheduling()
-    Planner-->>User: MemoryPlan (tensor -> offset)
-
-    User->>Executor: Execute(graph, plan, inputs)
-    Executor->>Alloc: Allocate(activations)
-    loop для каждого узла в topological order
-        Executor->>Kernels: op.Compute(inputs, output)
-        Kernels-->>Executor: output tensor
-        Executor->>Profiler: RecordEvent(op_name, duration)
-    end
-    Executor->>Alloc: Reset()
-    Executor-->>User: output logits
-
-    User->>Profiler: ExportTrace("trace.json")
-```
-
----
-
-## Модули
-
-| Модуль | Ответственность | Тестовая стратегия |
-|---|---|---|
-| `tensor` | Хранение данных: raw buffer, shape, strides, dtype. Владеющие тензоры и views. | Unit: индексация, view-семантика, move-семантика. |
-| `graph` | DAG-представление модели: узлы, рёбра, shape inference, топологическая сортировка. | Unit: корректность топологической сортировки, обнаружение некорректных ссылок. |
-| `kernels` | Реализации операторов: `MatMul`, `Add`, `LayerNorm`, `Softmax`, `GELU`, `Embedding`, `Transpose`, `Reshape`. Naive и SIMD-варианты за одним интерфейсом. | Unit: числовое сравнение с PyTorch reference (tolerance 1e-4). |
-| `memory` | `ArenaAllocator` (bump allocator для активаций), `PersistentAllocator` (веса, KV-cache), `MemoryPlanner` (interval scheduling для reuse буферов). | Unit: изолированно от графа — синтетические lifetime-интервалы. |
-| `passes` | Graph-to-graph трансформации: operator fusion, constant folding, dead code elimination. | Unit: сравнение "граф до / граф после" + инвариантность численного результата. |
-| `executor` | Обход графа в topological order, dispatch операторов, thread pool, интеграция с `memory` и `passes`. | Integration: полный forward pass против PyTorch reference; correctness под многопоточностью (детерминированность результата независимо от числа потоков). |
-| `io` | Парсинг custom binary формата весов (и, в перспективе, ONNX subset), построение `Graph`. | Unit: round-trip сериализация/десериализация, обработка повреждённых файлов. |
-| `profiler` | Instrumentation-профилирование: тайминги операторов, экспорт в Chrome Trace Event Format. | Unit: полнота трейса (все узлы графа представлены), консистентность суммарного времени. |
-
----
-
-## Модель памяти
-
-Две области аллокации с принципиально разным временем жизни данных.
-
-```mermaid
-flowchart LR
-    subgraph PERSISTENT["PersistentAllocator — lifetime = сессия"]
-        direction TB
-        W["Веса модели\n(load-once, immutable)"]
-        KV["KV-cache\n(pre-allocated: max_seq_len)"]
-    end
-
-    subgraph ARENA["ArenaAllocator — lifetime = один forward pass"]
-        direction TB
-        A1["Activation buffer 1"]
-        A2["Activation buffer 2"]
-        A3["Activation buffer N"]
-        RESET["Reset() после каждого прогона"]
-        A1 -.-> RESET
-        A2 -.-> RESET
-        A3 -.-> RESET
-    end
-
-    PLANNER["MemoryPlanner\nInterval scheduling:\nнепересекающиеся lifetime -> общий offset"]
-    PLANNER -.вычисляет offsets заранее.-> ARENA
-```
-
-`MemoryPlanner` выполняется один раз на этапе компиляции графа (не в рантайме) — это статический анализ времён жизни тензоров, аналогичный register allocation в компиляторах.
-
----
-
-## Формат весов
-
-Custom binary формат для этапа MVP (до подключения ONNX subset):
-
-```
-[header]
-  magic: uint32           // 0x494E4652 ("INFR")
-  version: uint32
-  num_tensors: uint32
-
-[per tensor, repeated num_tensors times]
-  name_len: uint32
-  name: char[name_len]
-  dtype: uint8            // enum: FP32 = 0, ...
-  ndim: uint32
-  shape: int64[ndim]
-  data: raw bytes         // row-major, size = product(shape) * sizeof(dtype)
-```
-
----
-
-## Технологический стек
-
-| Категория | Выбор |
-|---|---|
-| Язык | C++20 |
-| Сборка | CMake ≥ 3.20 |
-| Тесты | GoogleTest (via `FetchContent`) |
-| Бенчмарки | Google Benchmark (via `FetchContent`) |
-| SIMD | AVX2 intrinsics |
-| Sanitizers | ASan, UBSan, TSan (взаимоисключающие сборочные конфигурации) |
-| Формат трейсов | Chrome Trace Event Format (JSON) |
-| Экспорт весов | Python-скрипты (`tools/export_weights`), PyTorch как источник reference-значений для тестов |
-
----
-
-## Сборка и тесты
+Из корня репозитория собери Release. Для загрузки JPEG/PNG и обработки рисунка установи Pillow один раз. Готовый PGM-пример и пакетный эксперимент используют стандартную библиотеку Python. Модель и примеры уже входят в репозиторий.
 
 ```bash
-# Обычная сборка
-cmake -B build -DBUILD_TESTS=ON
-cmake --build build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
 ctest --test-dir build --output-on-failure
-
-# Сборка с AddressSanitizer
-cmake -B build-asan -DENABLE_ASAN=ON
-cmake --build build-asan
-ctest --test-dir build-asan
-
-# Бенчмарки
-cmake -B build-bench -DBUILD_BENCHMARKS=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build build-bench
-./build-bench/benchmarks/inferforge_bench
+python3 -m venv build/ui-venv
+build/ui-venv/bin/python -m pip install Pillow
+build/ui-venv/bin/python tools/serve_web.py
 ```
 
----
+Открой [http://127.0.0.1:8765](http://127.0.0.1:8765). Нарисуй цифру, выбери PNG/JPEG/PGM с диска или переключись на **Пример MNIST**. Нажми **Распознать и сравнить**. После этого видны фактический растр, цифра, логиты и свежий замер трёх режимов. В блоке **Граф, планы и решение дерева** переключи стратегию и выбери первый шаг, чтобы посмотреть, какие узлы слиты, какое ядро вызывается и какие тензоры получают буферы. Для своего изображения можно указать метку, чтобы сравнить с ответом модели. Официальные примеры используют сохранённые метки и эталонные логиты PyTorch.
 
-## Roadmap
+С диска тот же сценарий можно запустить одной командой. Для своего файла замени путь, при необходимости укажи `--ink dark` или `--ink light` и `--label 7`.
 
-- [x] Этап 0 — окружение: CMake-скелет, sanitizers, тестовая инфраструктура
-- [ ] Этап 1 — `tensor` + `graph` + 8 базовых операторов, сверка с PyTorch
-- [ ] Этап 2 — naive single-threaded `executor`, end-to-end прогон одного transformer-блока
-- [ ] Этап 3 — `memory`: `ArenaAllocator`, `PersistentAllocator`, `MemoryPlanner`
-- [ ] Этап 4 — SIMD-ядра (AVX2 GEMM), operator fusion passes
-- [ ] Этап 5 — thread pool, параллельный `executor`
-- [ ] Этап 6 — KV-cache, авторегрессивная генерация
-- [ ] Этап 7 — `profiler`, Chrome Trace export, сравнение с PyTorch baseline
+```bash
+build/ui-venv/bin/python tools/mnist_compare.py examples/mnist/test-00000.pgm \
+  --report build/image-comparison.json --prepared build/prepared.pgm
+```
 
-Целевая модель для MVP: GPT-2 (124M, 12 слоёв), веса экспортируются из HuggingFace `transformers` в custom binary формат.
+Для рисунка или фотографии с размером, отличным от 28 × 28 сервис приводит яркость к светлому штриху на тёмном фоне, обрезает фон по порогу яркости 24, масштабирует штрих с сохранением пропорций до 20 пикселей по длинной стороне и центрирует в поле 28 × 28. Размеры больше 2048 × 2048 и файлы больше 1,25 МБ отклоняются. Готовые кадры MNIST сохраняются попиксельно. Показанный растр преобразуется в `float32(pixel / 255)`. C++ получает один тензор на все планы. CLI и веб вызывают `inferforge_bench compare`, который измеряет только `Plan::run()` в Release. Таблица содержит медианы и Q1–Q3. Кнопка «Скачать JSON» сохраняет растр, результаты и сырые серии. Парный интервал, содержащий ноль, помечает разницу в пределах измеренного разброса.
+
+Для второго сценария открой **Пакеты** и нажми **Сравнить пакеты** или выполни:
+
+```bash
+python3 tools/mnist_batch.py
+```
+
+Используется сохранённый префикс официального тестового split, первые `M ∈ {1, 2, 4, 8, 16, 32, 64}` изображений. На каждый размер создаётся статический граф с теми же весами. Выход каждой строки сверяется с одиночным запуском. Сводка и сырые замеры записываются в `build/mnist-batches/`. Оба сценария работают офлайн после установки Pillow. [Отчёт и команды точного воспроизведения](results/mnist-comparison/README.md)
+
+## Распознавание MNIST
+
+**1. Подготовить модель.** В репозитории уже есть [конвертированная модель](examples/mnist.model), шесть настоящих PGM и эталонные логиты. Для инференса и CTest достаточно этих файлов. Эта команда заново получает оригинальные веса и экспортирует их. PyTorch нужен на этапе подготовки и сверки.
+
+```bash
+python3 -m venv build/mnist-venv
+build/mnist-venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+build/mnist-venv/bin/python tools/prepare_mnist.py
+```
+
+Экспортёр повторно использует проверенный `build/mnist-cache/model.pth`. Для офлайн-экспорта с уже установленным PyTorch передай `--checkpoint /path/to/model.pth`. Веса получены из [модели Zolisa/pytorch-mnist-tutorial](https://huggingface.co/Zolisa/pytorch-mnist-tutorial), MIT, ревизия `fad8964f0780f6a2b85a8f61a0adcdc7ac5066cd`. SHA-256 скачанного checkpoint — `98443600f8808e4d9ffe9e502c5d87eca727fe1d075d214e5a15edea5d84f018`. [Атрибуция модели и данных](examples/mnist/ATTRIBUTION.md)
+
+**2. Распознать изображение.** После сборки следующая команда работает офлайн со стандартным Python. Она выводит путь, предсказанную цифру и десять логитов. `--mode separate` или `--mode fused` меняет стратегию.
+
+```bash
+python3 tools/mnist.py examples/mnist/test-00000.pgm --write-input build/mnist-00000.input
+./build/inferforge run examples/mnist.model build/mnist-00000.input learned results/optimizer.tree
+```
+
+В браузере запусти `python3 tools/serve_web.py`, выбери `mnist.model` и изображение, затем нажми **Выполнить**. Фактические пиксели, метка и логиты отображаются под планом. Рядом указаны архивные медианы `run()` для трёх стратегий. У **Тензоры → W1** загружается фрагмент до 8 × 8 по выбранным координатам. Свои PGM можно добавить в `examples/mnist/` и перезагрузить страницу.
+
+**3. Посмотреть план и дерево.**
+
+```bash
+./build/inferforge plan examples/mnist.model learned results/optimizer.tree
+```
+
+Первый слой `784 → 128` состоит из MatMul, смещения и ReLU. На форме `(1, 784, 128)` дерево проходит `K > 224 → N > 6 → K > 320 → fused`. Второй слой `128 → 10` заканчивается на Add. План содержит три шага для `learned` и `fused`, пять для `separate`.
+
+**4. Воспроизвести сверку и бенчмарк.** Сверка использует первые 100 изображений тестового split. Исходные IDX-архивы скачиваются один раз и проверяются по SHA-256. Для замеров нужна Release-сборка. В архивном прогоне использовалась привязка `taskset -c 2` перед каждой командой бенчмарка. Номер доступного ядра зависит от машины.
+
+```bash
+build/mnist-venv/bin/python tools/prepare_mnist.py --verify --report build/mnist-verification
+./build/inferforge_bench layer build/mnist-verification/layer.csv \
+  examples/mnist.model build/mnist-00000.input hidden_product 45 5000
+./build/inferforge_bench network build/mnist-verification/network.csv \
+  examples/mnist.model build/mnist-00000.input results/optimizer.tree 45 5000
+python3 tools/train_optimizer.py network build/mnist-verification/network.csv
+```
+
+### Пиксели, веса и результаты
+
+Поддерживается один бинарный PGM `P5` 28 × 28 с `maxval=255`, тёмным фоном и светлым штрихом. Пиксели читаются слева направо и сверху вниз. Из каждого байта получается `float32(pixel / 255)`, после чего развёртка записывается как тензор `[1, 784]`. Геометрия и ориентация сохраняются. Карточка и исходный `simple_nn.py` не указывают нормализацию при обучении. Деление на 255 — зафиксированное до сверки допущение. Индекс наибольшего логита задаёт цифру, логиты остаются необработанными оценками.
+
+[Экспортёр](tools/prepare_mnist.py) загружает проверенный CPU state_dict с `weights_only=True`, сверяет четыре ключа и формы, транспонирует веса в `[784, 128]` и `[128, 10]`, сериализует row-major с девятью значащими цифрами. Путь изображения и интерпретация логитов находятся в [примере](tools/mnist.py). C++ выполняет MNIST через тот же загрузчик и планировщик, что и демонстрационную сеть.
+
+На выборке 0–99 argmax совпал с PyTorch на 100/100 изображениях, точность обоих путей — 98/100. Наибольшее абсолютное расхождение логитов — 2,389 × 10⁻⁶. Три стратегии C++ вернули одинаковые логиты на всех 100 изображениях. Слияние выиграло 44 из 45 парных серий первого слоя с реальными весами. [Отчёт MNIST](results/mnist/README.md)
+
+## Сборка и локальный запуск
+
+Из корня репозитория, с CMake ≥ 3.20 и компилятором C++20:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+python3 tools/serve_web.py
+```
+
+Открой [http://127.0.0.1:8765](http://127.0.0.1:8765). Сервер использует стандартную библиотеку Python 3.9+. Все ресурсы интерфейса локальные. Сборка движка и запуск CLI обходятся без Python. CMake добавляет проверки `optimizer_pipeline`, `web_contract`, `mnist_offline` и `mnist_comparison`, если находит Python. Все тесты CTest выполняются без PyTorch и сети.
+
+### Демонстрация
+
+1. Открой **Граф и план**. По умолчанию выбраны `demo.model`, `demo.input` и `optimizer.tree`. Переключи `separate → learned`. Исходная схема останется на месте, а в плане останутся три шага вместо пяти.
+2. Выбери `FusedMatMulAddReLU`. Слева выделятся исходные MatMul, Add и ReLU, справа появятся ядро `fusedMatMulAddRelu`, формы `M=2, K=4, N=8` и путь `K=4 <= 224 → лист fused`. При выборе `fused` инспектор укажет, что режим задал пользователь.
+3. Открой **Тензоры**. В `separate` рабочие буферы занимают 272 Б, в `learned` — 144 Б. У `hidden_product` и `hidden_sum` останутся логические формы, а в столбце хранения появится «Буфер не выделен». Нажми `W1` или `b1`, чтобы открыть матрицу константы.
+4. Нажми **Выполнить**. Результат — строки `[5, 0, 9]` и `[2.5, 1.5, 3]`. Замени первое число входа с `2` на `3`: первая строка выхода станет `[4.5, 1, 8.5]`. Кнопка **Выполнить два входа на одном плане** передаст в один процесс C++ вход из файла и вход из редактора для двух вызовов `run()`.
+5. В **Эксперименте** выбери форму `1 × 4 × 384` в таблице или на диаграмме. На архивном прогоне её медианы — 352,206 нс для `separate` и 240,124 нс для `fused`. В итогах по 52 отложенным формам слияние сэкономило 8,25% времени относительно `separate`. Дерево повторило выбор `fused` на всех этих формах, его дополнительная экономия составила 0%.
+
+### Свои файлы
+
+Списки содержат `*.model` и `*.input` из `examples/` и `*.tree` из `results/`. Добавь свои файлы и перезагрузи страницу, либо укажи каталоги при старте:
+
+```bash
+python3 tools/serve_web.py --examples path/to/examples --results path/to/results
+```
+
+Для другой сборки используй `--engine path/to/inferforge`, для другого локального порта — `--port 8766`. Вкладка **Эксперимент** читает `fragments.csv`, `holdout.csv` и `optimizer.tree` из каталога результатов. При открытии вкладки и по кнопке **Обновить замеры** сервер перечитывает файлы. `holdout.csv` задаёт принадлежность к отложенной выборке. Прогноз всех форм вычисляет C++ по актуальному дереву. `network.csv` добавляет отдельный замер полной сети. В необязательном файле `metadata.json` укажи поля `cpu`, `build` и `network_model` для нового прогона.
+
+## CLI и архитектура
+
+```bash
+./build/inferforge run examples/demo.model examples/demo.input separate
+./build/inferforge plan examples/demo.model fused
+./build/inferforge plan examples/demo.model learned results/optimizer.tree
+./build/inferforge predict results/optimizer.tree 2 4 8
+./build/inferforge inspect examples/demo.model examples/demo.input learned results/optimizer.tree
+./build/inferforge run-json examples/demo.model examples/demo.input learned results/optimizer.tree
+```
+
+`inspect` возвращает JSON с исходным графом, готовыми шагами, соответствием исходным узлам, решениями по кандидатам и фактическим размещением тензоров. `run-json` добавляет вход и выход каждого запуска. Последний необязательный аргумент `NEXT_INPUT` задаёт второй файл входа. Обе матрицы рассчитываются на одном экземпляре плана, а первый результат сериализуется до перезаписи его буфера вторым. Неконечные значения выхода передаются в JSON строками `NaN`, `Infinity` и `-Infinity`.
+
+Схема вызова: браузер → локальный сервер Python → отдельный процесс CLI C++ на каждый запрос к движку. Сервер подготавливает временный файл для ввода из редактора. C++ отвечает за загрузку, слияние, выбор дерева, выделение буферов и инференс. Браузер отвечает за визуализацию и агрегирование готовых медиан по выбранной выборке. Учёт памяти суммирует байты выделенных тензорных буферов плана, включая вход и выход. Размер весов, накладные расходы контейнеров и временные данные ядер в эту сумму не входят.
+
+| Файл | Ответственность |
+|---|---|
+| [graph.cpp](src/graph.cpp), [tensor.hpp](src/tensor.hpp) | Чтение модели и входа, формы и плотное хранение float32 |
+| [plan.cpp](src/plan.cpp), [plan_json.cpp](src/plan_json.cpp) | Подготовка плана, выделение буферов, исполнение и JSON-представление |
+| [kernels.cpp](src/kernels.cpp), [optimizer.cpp](src/optimizer.cpp) | Вычислительные ядра и обход обученного дерева |
+| [serve_web.py](tools/serve_web.py), [web/](web/) | Локальный HTTP-сервер и интерфейс |
+| [benchmark.cpp](tools/benchmark.cpp), [train_optimizer.py](tools/train_optimizer.py) | Замеры, обучение CART, экспорт и оценка |
+
+`loadModel()` читает граф. `Plan::prepare()` принимает его во владение и выбирает шаги. Слияние допускается, когда у промежуточных результатов MatMul и Add по одному потребителю с учётом выхода графа. `Plan::run()` копирует вход в готовый буфер и выполняет шаги. Ссылка на результат принадлежит плану и действительна, пока план существует на том же месте. Следующий вызов может перезаписать выход.
+
+Формат модели построчный (`inferforge-model 1`). За заголовком идут объявления `input <имя> <строки> <столбцы>`, `const <имя> <строки> <столбцы> <значения>`, `node <операция> <результат> <операнды>` и завершающее `output <имя>`. Значения читаются по строкам матрицы. Пробелы разделяют поля, `#` начинает комментарий. Узлы ссылаются на ранее объявленные тензоры. Вход использует `inferforge-tensor 1`, два размера и значения. Примеры сохранены в [examples/](examples/).
+
+## Повтор эксперимента
+
+```bash
+mkdir -p build/repro
+./build/inferforge_bench fragments build/repro/fragments.csv 1729 210 9 1000
+python3 tools/train_optimizer.py train build/repro/fragments.csv build/repro/optimizer.tree ./build/inferforge \
+  --seed 42 --depth 3 --min-leaf 5 --test-fraction 0.25 --holdout build/repro/holdout.csv
+./build/inferforge_bench network build/repro/network.csv examples/demo.model examples/demo.input \
+  build/repro/optimizer.tree 15 2500
+python3 tools/train_optimizer.py network build/repro/network.csv
+python3 tools/serve_web.py --results build/repro
+```
+
+В интерфейсе итог по фрагментам — сумма медиан выбранного варианта по формам в мкс. График и таблица используют медианы отдельных форм в нс на вызов. Обе оси используют одинаковое преобразование. По умолчанию оно логарифмическое, линейный масштаб доступен в переключателе. Экономия дерева — разность между временем лучшей фиксированной стратегии и временем дерева, делённая на время фиксированной стратегии. Полная сеть показана отдельно в нс на `run()`. Детали архивного прогона, оборудование и исходные данные описаны в [results/README.md](results/README.md).
+
+Демонстрационные веса подобраны вручную. MVP поддерживает статические двумерные float32-тензоры, один CPU-поток и операции MatMul, Add и ReLU. Исторические материалы по архитектуре сохранены в [docs/theory/](docs/theory/).

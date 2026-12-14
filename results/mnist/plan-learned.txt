@@ -1,0 +1,12 @@
+Graph nodes
+  hidden_product = MatMul(pixels, W1) [M=1 K=784 N=128]
+  hidden_sum = Add(hidden_product, b1)
+  hidden = ReLU(hidden_sum)
+  logits_product = MatMul(hidden, W2) [M=1 K=128 N=10]
+  logits = Add(logits_product, b2)
+Fusion candidates
+  hidden_product -> hidden_sum -> hidden [M=1 K=784 N=128] K=784 > 224; N=128 > 6; K=784 > 320; fused
+Execution steps
+  hidden = FusedMatMulAddReLU(pixels, W1, b1) [M=1 K=784 N=128]
+  logits_product = MatMul(hidden, W2) [M=1 K=128 N=10]
+  logits = Add(logits_product, b2)
